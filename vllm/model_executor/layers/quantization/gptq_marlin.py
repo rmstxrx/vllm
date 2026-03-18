@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.layers.quantization.utils.gptq_utils import (
     get_dynamic_override,
@@ -160,6 +161,8 @@ class GPTQMarlinConfig(QuantizationConfig):
         self.modules_in_block_to_quantize = modules_in_block_to_quantize or []
         # used to identify GPTQ model quantized by autoround
         self.autoround_version = full_config.get("autoround_version", "")
+        self.fp8_config: Fp8Config | None = None
+        self.fp8_layers: set[str] = set()
 
     def __repr__(self) -> str:
         return (
@@ -265,7 +268,11 @@ class GPTQMarlinConfig(QuantizationConfig):
         )
         if quant_method is None:
             return None
-        quant_method.input_dtype = get_marlin_input_dtype(prefix)
+        marlin_input_dtype = get_marlin_input_dtype(prefix)
+        if hasattr(quant_method, "marlin_input_dtype"):
+            quant_method.marlin_input_dtype = marlin_input_dtype
+        else:
+            quant_method.input_dtype = marlin_input_dtype
         return quant_method
 
     @classmethod
@@ -293,10 +300,14 @@ class GPTQMarlinConfig(QuantizationConfig):
             quant_type=cls.TYPE_MAP[(num_bits, sym)], group_size=group_size
         )
 
-    def apply_vllm_mapper(self, hf_to_vllm_mapper):
+    def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
         if self.modules_in_block_to_quantize is not None:
             self.modules_in_block_to_quantize = hf_to_vllm_mapper.apply_list(
                 self.modules_in_block_to_quantize
+            )
+        if self.fp8_layers:
+            self.fp8_layers = set(
+                hf_to_vllm_mapper.apply_list(sorted(self.fp8_layers))
             )
 
     def maybe_update_config(self, model_name: str, revision: str | None = None):
@@ -309,9 +320,19 @@ class GPTQMarlinConfig(QuantizationConfig):
                     for sublist in self.modules_in_block_to_quantize
                     for item in sublist
                 ]
+            metadata = get_safetensors_params_metadata(
+                model_name,
+                revision=revision,
+            )
+            self._detect_fp8_layers(metadata)
             return
 
-        unquant_dtypes = [torch.float16, torch.bfloat16, torch.float32]
+        unquant_dtypes = [
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float8_e4m3fn,
+        ]
         metadata = get_safetensors_params_metadata(model_name, revision=revision)
         quant_layers: set[str] = {
             param_name.rsplit(".", 1)[0]
@@ -320,6 +341,109 @@ class GPTQMarlinConfig(QuantizationConfig):
             and _SAFETENSORS_TO_TORCH_DTYPE[dtype] not in unquant_dtypes
         }
         self.modules_in_block_to_quantize = list(quant_layers)
+        self._detect_fp8_layers(metadata)
+
+    def _detect_fp8_layers(self, metadata: dict[str, dict[str, Any]]) -> None:
+        self.fp8_config = None
+        self.fp8_layers = set()
+
+        fp8_weight_layers: set[str] = set()
+        fp8_scale_layers: set[str] = set()
+        for param_name, info in metadata.items():
+            dtype = info.get("dtype")
+            if dtype is None:
+                continue
+
+            layer_prefix = param_name.rsplit(".", 1)[0]
+            torch_dtype = _SAFETENSORS_TO_TORCH_DTYPE.get(dtype)
+            if (
+                param_name.endswith(".weight")
+                and torch_dtype == torch.float8_e4m3fn
+            ):
+                fp8_weight_layers.add(layer_prefix)
+            elif param_name.endswith(".weight_scale_inv"):
+                fp8_scale_layers.add(layer_prefix)
+
+        fp8_layers = fp8_weight_layers & fp8_scale_layers
+        if not fp8_layers:
+            return
+
+        block_size: list[int] | None = None
+        for layer_prefix in sorted(fp8_layers):
+            current_block_size = self._infer_fp8_block_size(metadata, layer_prefix)
+            if current_block_size is None:
+                logger.warning(
+                    "Hybrid GPTQ+FP8: malformed FP8 metadata for layer %s; "
+                    "disabling FP8 dispatch.",
+                    layer_prefix,
+                )
+                return
+
+            if block_size is None:
+                block_size = current_block_size
+            elif current_block_size != block_size:
+                logger.warning(
+                    "Hybrid GPTQ+FP8: inconsistent FP8 block sizes detected "
+                    "across layers (expected %s, got %s for %s); disabling "
+                    "FP8 dispatch.",
+                    block_size,
+                    current_block_size,
+                    layer_prefix,
+                )
+                return
+
+        if block_size is None:
+            return
+
+        self.fp8_config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=block_size,
+        )
+        self.fp8_layers = fp8_layers
+        logger.info(
+            "Hybrid GPTQ+FP8: detected %d FP8 layers (block_size=%s). "
+            "These will use Fp8LinearMethod.",
+            len(fp8_layers),
+            block_size,
+        )
+
+    @staticmethod
+    def _infer_fp8_block_size(
+        metadata: dict[str, dict[str, Any]],
+        layer_prefix: str,
+    ) -> list[int] | None:
+        weight_info = metadata.get(f"{layer_prefix}.weight")
+        scale_info = metadata.get(f"{layer_prefix}.weight_scale_inv")
+        if weight_info is None or scale_info is None:
+            return None
+
+        weight_shape = weight_info.get("shape")
+        scale_shape = scale_info.get("shape")
+        if (
+            weight_shape is None
+            or scale_shape is None
+            or len(weight_shape) != 2
+            or len(scale_shape) != 2
+            or any(dim <= 0 for dim in weight_shape)
+            or any(dim <= 0 for dim in scale_shape)
+        ):
+            return None
+
+        if any(
+            weight_dim % scale_dim != 0
+            for weight_dim, scale_dim in zip(weight_shape, scale_shape)
+        ):
+            return None
+
+        block_size = [
+            weight_dim // scale_dim
+            for weight_dim, scale_dim in zip(weight_shape, scale_shape)
+        ]
+        if any(block_dim <= 0 for block_dim in block_size):
+            return None
+
+        return block_size
 
 
 class GPTQMarlinLinearMethod(LinearMethodBase):

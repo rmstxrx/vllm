@@ -10,6 +10,7 @@ import regex as re
 import torch
 
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -131,28 +132,53 @@ def get_linear_quant_method(
     prefix: str,
     linear_method_cls: type,
 ):
-    cloned_config = deepcopy(config)
     parallel_lm_head_quantized = (
-        isinstance(layer, ParallelLMHead) and cloned_config.lm_head_quantized
+        isinstance(layer, ParallelLMHead) and config.lm_head_quantized
     )
     if isinstance(layer, LinearBase) or parallel_lm_head_quantized:
         is_layer_quantized = is_layer_gptq_quantized(
             prefix=prefix,
-            quantized_layers=cloned_config.modules_in_block_to_quantize,
-            fused_mapping=cloned_config.packed_modules_mapping,
+            quantized_layers=config.modules_in_block_to_quantize,
+            fused_mapping=config.packed_modules_mapping,
         )
         # False = skip module, None = no override, else = Positive match
         if get_dynamic_override(  # noqa: E712
-            cloned_config,  # noqa: E712
+            config,  # noqa: E712
             layer_name=prefix,
         ) == False or (not is_layer_quantized):  # noqa: E712
             if parallel_lm_head_quantized:
                 return UnquantizedEmbeddingMethod()
+            if config.get_name() == "gptq_marlin" and config.fp8_config is not None:
+                if _is_layer_fp8(
+                    prefix,
+                    config.fp8_layers,
+                    config.packed_modules_mapping,
+                ):
+                    return Fp8LinearMethod(config.fp8_config)
             return UnquantizedLinearMethod()
 
+        cloned_config = deepcopy(config)
         if prefix:
             # Dynamic per module/layer rules may override base config
             override_config(cloned_config, prefix=prefix)
 
         return linear_method_cls(cloned_config)
     return None
+
+
+def _is_layer_fp8(
+    prefix: str,
+    fp8_layers: set[str],
+    fused_mapping: Mapping[str, list[str]] = MappingProxyType({}),
+) -> bool:
+    """Check whether a layer should dispatch through the FP8 path."""
+    proj_name = prefix.split(".")[-1]
+
+    if proj_name in fused_mapping:
+        shard_prefixes = [
+            prefix.replace(proj_name, shard_proj_name)
+            for shard_proj_name in fused_mapping[proj_name]
+        ]
+        return all(shard_prefix in fp8_layers for shard_prefix in shard_prefixes)
+
+    return prefix in fp8_layers
